@@ -1,6 +1,10 @@
-"""Page Object: страница доски YouGile."""
-from typing import List, Optional
+"""Страница проекта и доски YouGile."""
 
+import allure
+from selenium.common.exceptions import (
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -8,163 +12,186 @@ from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import TimeoutException
 
-import allure
+import config
 
-_JS_EDITABLE = """
-var el = document.activeElement;
-if (!el) { return null; }
-var tag = el.tagName;
-if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) { return el; }
-return null;
-"""
+
+def _xpath_literal(text: str) -> str:
+    """Записать произвольное название как строковый литерал XPath."""
+    if "'" not in text:
+        return f"'{text}'"
+    if '"' not in text:
+        return f'"{text}"'
+    parts = [f"'{part}'" for part in text.split("'")]
+    separator = ', "\'", '
+    return f"concat({separator.join(parts)})"
 
 
 class BoardPage:
-    """Страница доски YouGile."""
+    """Навигация по проекту и работа с колонками."""
+
+    add_column_button = (
+        By.XPATH,
+        "//div[@role='button'][contains(., 'Создать колонку')]",
+    )
+    column_title = (
+        By.XPATH,
+        "//span[contains(@class, 'line-clamp-3')]",
+    )
+    editors = (By.CSS_SELECTOR, "input, textarea, [contenteditable='true']")
 
     def __init__(self, driver: WebDriver) -> None:
         self.driver = driver
-        self.wait = WebDriverWait(driver, 30)
-        self.add_column_button = (
-            By.XPATH, "//div[@role='button'][contains(., 'Создать колонку')]"
+        self.wait = WebDriverWait(
+            driver,
+            config.TIMEOUT,
+            ignored_exceptions=(StaleElementReferenceException,),
         )
-        self.column_title = (
-            By.XPATH, "//span[contains(@class, 'line-clamp-3')]"
-        )
-        self.board_tab = (
-            By.XPATH, "//div[@data-testid='board-tab'][@title='Диплом доска']"
-        )
+        project_name = _xpath_literal(config.PROJECT_NAME)
         self.project_item = (
             By.XPATH,
             "//div[@data-testid='project-item']"
-            "[.//div[contains(text(), 'Диплом Тест Проект')]]",
+            f"[.//div[normalize-space()={project_name}]]",
         )
-        self._before_ids: set = set()
+        self.board_tab = (
+            By.XPATH,
+            "//div[@data-testid='board-tab']"
+            f"[@title={_xpath_literal(config.BOARD_NAME)}]",
+        )
 
-    def _snapshot_editables(self) -> None:
-        """Запомнить редактируемые элементы до клика."""
-        self._before_ids = {
-            e.id
-            for e in self.driver.find_elements(
-                By.CSS_SELECTOR, "input, textarea, [contenteditable='true']"
-            )
-        }
+    @allure.step("Дождаться появления проекта в рабочей области")
+    def wait_for_project(self) -> WebElement:
+        """Дождаться проекта после авторизации."""
+        return self.wait.until(
+            EC.visibility_of_element_located(self.project_item)
+        )
 
-    def _find_editor(self) -> Optional[WebElement]:
-        """Редактор в фокусе или новый редактируемый элемент."""
-        el = self.driver.execute_script(_JS_EDITABLE)
-        if el is not None:
-            return el
-        for e in self.driver.find_elements(
-            By.CSS_SELECTOR, "input, textarea, [contenteditable='true']"
-        ):
-            if e.is_displayed() and e.id not in self._before_ids:
-                return e
-        return None
-
-    @allure.step("Открыть проект и доску 'Диплом доска'")
+    @allure.step("Открыть проект и доску")
     def open_board(self) -> None:
-        """Клик на проект, затем на вкладку доски."""
+        """Перейти из списка проектов на заданную доску."""
         project = self.wait.until(
             EC.element_to_be_clickable(self.project_item)
         )
-        self.driver.execute_script(
-            "arguments[0].scrollIntoView({block:'center'});", project
-        )
+        self._scroll_to(project)
         project.click()
         tab = self.wait.until(EC.element_to_be_clickable(self.board_tab))
         tab.click()
-        self.wait.until(
-            EC.presence_of_element_located(self.add_column_button)
-        )
+        self.wait.until(self._show_add_button)
 
-    @allure.step("Нажать 'Создать колонку'")
-    def click_add_column(self) -> None:
-        """Открыть редактор названия колонки."""
-        self._snapshot_editables()
-        btn = self.wait.until(
-            EC.presence_of_element_located(self.add_column_button)
-        )
-        self.driver.execute_script(
-            "arguments[0].scrollIntoView({block:'center'});", btn
-        )
-        try:
-            btn.click()
-        except Exception:
-            self.driver.execute_script("arguments[0].click();", btn)
-        self.wait.until(lambda d: self._find_editor() is not None)
+    def _show_add_button(self, driver: WebDriver) -> WebElement | bool:
+        """На длинной доске действие находится справа за краем окна."""
+        for button in driver.find_elements(*self.add_column_button):
+            self._scroll_to(button)
+            if button.is_displayed() and button.is_enabled():
+                return button
+        return False
 
-    @allure.step("Ввести название '{name}' и подтвердить Enter")
-    def type_column_name(self, name: str) -> None:
-        """Ввести название и дождаться появления колонки."""
-        field = self._find_editor()
-        if field is None:
-            raise Exception("Редактор названия колонки не найден")
-        try:
-            field.send_keys(Keys.CONTROL, "a")
-            field.send_keys(name)
-            field.send_keys(Keys.RETURN)
-        except Exception:
-            self.driver.execute_script(
-                "arguments[0].textContent = arguments[1];"
-                "arguments[0].dispatchEvent(new Event('input',{bubbles:true}));",
-                field,
-                name,
-            )
-            self.driver.execute_script(
-                "arguments[0].dispatchEvent(new KeyboardEvent('keydown',"
-                "{key:'Enter',code:'Enter',keyCode:13,bubbles:true,"
-                "cancelable:true}));",
-                field,
-            )
-        self.wait.until(lambda d: name in self.get_column_titles())
+    def is_board_open(self) -> bool:
+        """Проверить видимость действия создания колонки на доске."""
+        visible = EC.visibility_of_element_located(self.add_column_button)
+        return bool(visible(self.driver))
 
-    @allure.step("Создать колонку '{name}'")
+    @allure.step("Создать колонку")
     def create_column(self, name: str) -> None:
-        """Создать колонку на доске."""
-        self.click_add_column()
-        self.type_column_name(name)
+        """Открыть редактор, заполнить название и дождаться новой колонки."""
+        button = self.wait.until(self._show_add_button)
+        previous_ids, previous_focus = self._editor_snapshot()
+        button.click()
+        editor = self.wait.until(
+            lambda driver: self._find_new_editor(previous_ids, previous_focus)
+        )
+        self._submit_name(editor, name)
+        self.wait.until(lambda driver: self.has_column(name))
 
-    @allure.step("Переименовать колонку '{old}' -> '{new}'")
+    @allure.step("Переименовать колонку")
     def rename_column(self, old: str, new: str) -> None:
-        """Клик по заголовку, редактирование, подтверждение."""
-        title = self.wait.until(
-            EC.element_to_be_clickable(
-                (
-                    By.XPATH,
-                    f"//span[contains(@class,'line-clamp-3')]"
-                    f"[normalize-space()='{old}']",
-                )
-            )
-        )
-        self.driver.execute_script(
-            "arguments[0].scrollIntoView({block:'center'});", title
-        )
-        self._snapshot_editables()
+        """Изменить название указанной колонки."""
+        by, xpath = self.column_title
+        locator = (by, f"{xpath}[normalize-space()={_xpath_literal(old)}]")
+        title = self.wait.until(EC.element_to_be_clickable(locator))
+        self._scroll_to(title)
+        previous_ids, previous_focus = self._editor_snapshot()
         title.click()
         try:
-            WebDriverWait(self.driver, 5).until(
-                lambda d: d.execute_script(_JS_EDITABLE) is not None
+            editor = WebDriverWait(
+                self.driver,
+                min(config.TIMEOUT, 5),
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(
+                lambda driver: self._find_new_editor(
+                    previous_ids, previous_focus
+                )
             )
         except TimeoutException:
+            title = self.wait.until(EC.element_to_be_clickable(locator))
             ActionChains(self.driver).double_click(title).perform()
-            self.wait.until(
-                lambda d: d.execute_script(_JS_EDITABLE) is not None
+            editor = self.wait.until(
+                lambda driver: self._find_new_editor(
+                    previous_ids, previous_focus
+                )
             )
-        self.type_column_name(new)
+        self._submit_name(editor, new)
+        self.wait.until(
+            lambda driver: self.has_column(new) and not self.has_column(old)
+        )
 
-    @allure.step("Получить список колонок")
-    def get_column_titles(self) -> List[str]:
-        """Вернуть названия колонок на доске."""
+    def get_column_titles(self) -> list[str]:
+        """Вернуть видимые непустые названия колонок."""
+        titles = []
+        for element in self.driver.find_elements(*self.column_title):
+            if element.is_displayed():
+                title = element.text.strip()
+                if title:
+                    titles.append(title)
+        return titles
+
+    def has_column(self, name: str) -> bool:
+        """Проверить видимость колонки с точным названием."""
+        by, xpath = self.column_title
+        exact = f"{xpath}[normalize-space()={_xpath_literal(name)}]"
+        for label in self.driver.find_elements(by, exact):
+            self._scroll_to(label)
+            if label.is_displayed() and label.text.strip() == name:
+                return True
+        return False
+
+    def _scroll_to(self, element: WebElement) -> None:
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView("
+            "{block: 'center', inline: 'center'});",
+            element,
+        )
+
+    def _available_editors(self) -> list[WebElement]:
         return [
-            el.text.strip()
-            for el in self.driver.find_elements(*self.column_title)
+            element
+            for element in self.driver.find_elements(*self.editors)
+            if element.is_displayed() and element.is_enabled()
         ]
 
-    @allure.step("Проверить наличие колонки '{name}'")
-    def has_column(self, name: str) -> bool:
-        """Проверить, что колонка отображается."""
-        return name in self.get_column_titles()
-    
+    def _editor_snapshot(self) -> tuple[set[str], str]:
+        return (
+            {element.id for element in self._available_editors()},
+            self.driver.switch_to.active_element.id,
+        )
+
+    def _find_new_editor(
+        self, previous_ids: set[str], previous_focus: str
+    ) -> WebElement | bool:
+        active = self.driver.switch_to.active_element
+        if active.id != previous_focus and (
+            active.tag_name in {"input", "textarea"}
+            or active.get_attribute("contenteditable") == "true"
+        ):
+            # После открытия редактора доска может сбросить прокрутку.
+            self._scroll_to(active)
+            if active.is_displayed() and active.is_enabled():
+                return active
+        for editor in self._available_editors():
+            if editor.id not in previous_ids:
+                return editor
+        return False
+
+    @staticmethod
+    def _submit_name(editor: WebElement, name: str) -> None:
+        editor.send_keys(Keys.CONTROL, "a", Keys.NULL, name, Keys.RETURN)
